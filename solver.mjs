@@ -376,6 +376,113 @@ function phase2Dfs(depth, remaining, cperm, eperm, sperm, lastFace, counter, out
   return false;
 }
 
+// Optimal phase-2 finish by A* to the fringe. The IDA* above re-proves
+// every depth below the optimum from scratch; with a bound that
+// underestimates by 2-3 moves that proof dominates the budget. A*
+// expands each state once (best g kept per state+last face), guided by
+// the same admissible bound, and the first fringe state popped gives
+// the optimal total. Returns the length (<= maxDepth) or -1.
+function solvePhase2AStar(cperm, eperm, sperm, lastFace, maxDepth, counter, out, offset) {
+  const startEntry = T.fringe.get(phase2Key(cperm, eperm, sperm));
+  if (startEntry) {
+    if (startEntry.dist > maxDepth) return -1;
+    const finish = invertMoves(startEntry.seq);
+    for (let i = 0; i < finish.length; i++) out[offset + i] = finish[i];
+    return startEntry.dist;
+  }
+  const h0 = phase2BoundStrong(cperm, eperm, sperm);
+  if (h0 > maxDepth) return -1;
+  // Binary heap ordered by (f, -g, insertion order) for determinism.
+  const heap = [];
+  let seqNo = 0;
+  const less = (a, b) => a.f < b.f || (a.f === b.f && (a.g > b.g || (a.g === b.g && a.seq < b.seq)));
+  const push = (node) => {
+    heap.push(node);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!less(heap[i], heap[p])) break;
+      const tmp = heap[i];
+      heap[i] = heap[p];
+      heap[p] = tmp;
+      i = p;
+    }
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length > 0) {
+      heap[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let s = i;
+        if (l < heap.length && less(heap[l], heap[s])) s = l;
+        if (r < heap.length && less(heap[r], heap[s])) s = r;
+        if (s === i) break;
+        const tmp = heap[i];
+        heap[i] = heap[s];
+        heap[s] = tmp;
+        i = s;
+      }
+    }
+    return top;
+  };
+  const keyOf = (c, e, s, lf) => ((c * N_EPERM + e) * N_SPERM + s) * 7 + lf;
+  const bestG = new Map();
+  const parent = new Map();
+  const startKey = keyOf(cperm, eperm, sperm, lastFace);
+  bestG.set(startKey, 0);
+  push({ f: h0, g: 0, seq: seqNo++, c: cperm, e: eperm, s: sperm, lf: lastFace, key: startKey });
+  while (heap.length > 0) {
+    const cur = pop();
+    if (bestG.get(cur.key) !== cur.g) continue;
+    if (++counter.nodes > counter.limit) {
+      counter.stopped = true;
+      return -1;
+    }
+    const entry = T.fringe.get(phase2Key(cur.c, cur.e, cur.s));
+    if (entry) {
+      const total = cur.g + entry.dist;
+      if (total > maxDepth) continue;
+      // Reconstruct start -> cur moves, then append the fringe finish.
+      const rev = [];
+      let k = cur.key;
+      while (parent.has(k)) {
+        const p = parent.get(k);
+        rev.push(p.move);
+        k = p.prev;
+      }
+      rev.reverse();
+      for (let i = 0; i < rev.length; i++) out[offset + i] = rev[i];
+      const finish = invertMoves(entry.seq);
+      for (let i = 0; i < finish.length; i++) out[offset + rev.length + i] = finish[i];
+      return total;
+    }
+    if (cur.f > maxDepth) continue;
+    const next = NEXT2[cur.lf];
+    for (let i = 0; i < next.length; i++) {
+      const m = next[i];
+      const nc = T.cpermMove[cur.c * 18 + m];
+      const ne = T.epermMove[cur.e * 18 + m];
+      const ns = T.spermMove[cur.s * 18 + m];
+      const ng = cur.g + 1;
+      const nh = phase2BoundStrong(nc, ne, ns);
+      const nf = ng + nh;
+      if (nf > maxDepth) continue;
+      const nlf = (m / 3) | 0;
+      const nkey = keyOf(nc, ne, ns, nlf);
+      const seen = bestG.get(nkey);
+      if (seen !== undefined && seen <= ng) continue;
+      bestG.set(nkey, ng);
+      parent.set(nkey, { prev: cur.key, move: m });
+      push({ f: nf, g: ng, seq: seqNo++, c: nc, e: ne, s: ns, lf: nlf, key: nkey });
+    }
+  }
+  return -1;
+}
+
 // ------------------------------------------------------------ fallback first solution
 
 // Plain iterative-deepening two-phase search for one solution, used only
@@ -451,9 +558,12 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
     if (depth + phase2BoundStrong(cperm, eperm, sperm) >= best.length) return;
     for (let i = 0; i < depth; i++) out[i] = path[i];
     const lastFace = depth === 0 ? 6 : (path[depth - 1] / 3) | 0;
-    const got = solvePhase2(cperm, eperm, sperm, lastFace, Math.min(best.length - 1 - depth, 20), counter, out, depth);
+    const got = solvePhase2AStar(cperm, eperm, sperm, lastFace, Math.min(best.length - 1 - depth, 20), counter, out, depth);
     if (got >= 0) {
-      const candidate = convert(Array.from(out.subarray(0, depth + got)));
+      // Simplify before comparing: the fringe finish can start with the
+      // same face the A* path ended on, and merging saves a move the
+      // raw length would miss.
+      const candidate = simplifyMoves(convert(Array.from(out.subarray(0, depth + got))));
       if (candidate.length < best.length) {
         best.moves = candidate;
         best.length = candidate.length;
@@ -496,18 +606,29 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
 // slice; the whole pass stops at `budgetEnd`.
 function shortenSolution(cube, moves, counter, budgetEnd) {
   let current = simplifyMoves(moves);
-  for (const width of [10, 8]) {
+  for (const width of [12, 10, 8, 6]) {
     let start = 0;
     while (start + width <= current.length && counter.nodes < budgetEnd) {
       const before = cube.clone().applyMoves(current.slice(0, start));
       const after = before.clone().applyMoves(current.slice(start, start + width));
       const windowCube = before.inverse().compose(after).inverse();
       const subBest = { moves: null, length: width };
-      const sliceEnd = Math.min(budgetEnd, counter.nodes + 250000);
-      improveOrientation(windowCube, counter, subBest, (m) => m, Math.floor((counter.nodes + sliceEnd) / 2), 0);
-      if (subBest.length > 0 && counter.nodes < sliceEnd) {
-        improveOrientation(windowCube.inverse(), counter, subBest, (m) => invertMoves(m), sliceEnd, 0);
+      const sliceStart = counter.nodes;
+      const sliceEnd = Math.min(budgetEnd, sliceStart + 600000);
+      // All six orientations share the window slice: a window that is
+      // stubborn in the UD subgroup often shortens in another axis.
+      const wviews = [];
+      for (const transform of AXIS_TRANSFORMS) {
+        const relabelled = transformCube(windowCube, transform);
+        const back = (m) => (transform ? mapMoves(m, transform.faceMapInv) : m);
+        wviews.push({ cube: relabelled, convert: back });
+        wviews.push({ cube: relabelled.inverse(), convert: (m) => back(invertMoves(m)) });
       }
+      wviews.forEach((view, index) => {
+        if (counter.nodes >= sliceEnd) return;
+        const end = sliceStart + Math.floor(((sliceEnd - sliceStart) * (index + 1)) / wviews.length);
+        improveOrientation(view.cube, counter, subBest, view.convert, end, 0);
+      });
       if (subBest.moves && subBest.length < width) {
         const spliced = simplifyMoves([...current.slice(0, start), ...subBest.moves, ...current.slice(start + width)]);
         if (spliced.length < current.length && cube.clone().applyMoves(spliced).isSolved()) {
