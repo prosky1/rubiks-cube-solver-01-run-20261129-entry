@@ -142,6 +142,43 @@ function slicePermOf(ep) {
   return permRank([ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8]);
 }
 
+// Allocation-free ranks reading a cubie array in place (hot path).
+function rank8At(arr, off) {
+  let rank = 0;
+  for (let i = 0; i < 8; i++) {
+    let smaller = 0;
+    const v = arr[off + i];
+    for (let j = i + 1; j < 8; j++) if (arr[off + j] < v) smaller++;
+    rank += smaller * FACT[7 - i];
+  }
+  return rank;
+}
+function sliceRankAt(ep) {
+  let rank = 0;
+  for (let i = 0; i < 4; i++) {
+    let smaller = 0;
+    const v = ep[8 + i];
+    for (let j = i + 1; j < 4; j++) if (ep[8 + j] < v) smaller++;
+    rank += smaller * FACT[3 - i];
+  }
+  return rank;
+}
+
+// The 18 moves as pure cubie permutations (orientation deltas dropped):
+// composing a state with move m sends perm[to] to perm[MOVE_PERM[m][to]].
+const MOVE_CP = [];
+const MOVE_EP = [];
+for (let face = 0; face < 6; face++) {
+  let cp = [0, 1, 2, 3, 4, 5, 6, 7];
+  let ep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  for (let power = 0; power < 3; power++) {
+    cp = cp.map((_, to) => cp[QUARTER[face].cp[to]]);
+    ep = ep.map((_, to) => ep[QUARTER[face].ep[to]]);
+    MOVE_CP.push(Int8Array.from(cp));
+    MOVE_EP.push(Int8Array.from(ep));
+  }
+}
+
 // ------------------------------------------------------------ tables
 
 const PHASE2_MOVES = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
@@ -220,39 +257,69 @@ function pruningTable(size, start, moves, step) {
   return dist;
 }
 
+// Permutation move tables by direct composition: the table entry for a
+// permutation rank and a move is the rank of the permutation composed
+// with that move's cubie permutation. Same values as building them
+// through whole cubes, without the allocations.
+function permMoveTable(size, n, movePerms, moves) {
+  const table = new Int32Array(size * 18);
+  const perm = new Array(n);
+  const next = new Array(n);
+  for (let v = 0; v < size; v++) {
+    const unranked = permUnrank(v, n);
+    for (let i = 0; i < n; i++) perm[i] = unranked[i];
+    for (const m of moves) {
+      const mp = movePerms[m];
+      for (let to = 0; to < n; to++) next[to] = perm[mp[to]];
+      table[v * 18 + m] = permRank(next);
+    }
+  }
+  return table;
+}
+
+// Breadth-first pruning table over a pair of coordinates, with the step
+// inlined: index = a * sizeB + b, stepped through both move tables.
+function pairPruningTable(sizeA, sizeB, startA, startB, moves, moveA, moveB) {
+  const size = sizeA * sizeB;
+  const dist = new Uint8Array(size).fill(255);
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  const start = startA * sizeB + startB;
+  dist[start] = 0;
+  queue[tail++] = start;
+  while (head < tail) {
+    const cur = queue[head++];
+    const a = (cur / sizeB) | 0;
+    const b = cur - a * sizeB;
+    const nextDist = dist[cur] + 1;
+    const aBase = a * 18;
+    const bBase = b * 18;
+    for (let k = 0; k < moves.length; k++) {
+      const m = moves[k];
+      const nxt = moveA[aBase + m] * sizeB + moveB[bBase + m];
+      if (dist[nxt] === 255) {
+        dist[nxt] = nextDist;
+        queue[tail++] = nxt;
+      }
+    }
+  }
+  return dist;
+}
+
 export function initTables() {
   if (T.ready) return;
   T.twistMove = fullMoveTable(N_TWIST, (c, v) => writeTwist(c.co, v), (c) => twistOf(c.co));
   T.flipMove = fullMoveTable(N_FLIP, (c, v) => writeFlip(c.eo, v), (c) => flipOf(c.eo));
   T.sliceMove = fullMoveTable(N_SLICE, (c, v) => writeSlice(c.ep, v), (c) => sliceOf(c.ep));
-  T.cpermMove = fullMoveTable(N_CPERM, (c, v) => writeCornerPerm(c.cp, v), (c) => permRank(c.cp));
-  T.epermMove = phase2MoveTable(N_EPERM, (c, v) => writeUdPerm(c.ep, v), (c) => udPermOf(c.ep));
-  T.spermMove = phase2MoveTable(N_SPERM, (c, v) => writeSlicePerm(c.ep, v), (c) => slicePermOf(c.ep));
-  T.pruneTwistSlice = pruningTable(N_TWIST * N_SLICE, SOLVED_SLICE, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE;
-    const twist = (i / N_SLICE) | 0;
-    return T.twistMove[twist * 18 + m] * N_SLICE + T.sliceMove[slice * 18 + m];
-  });
-  T.pruneFlipSlice = pruningTable(N_FLIP * N_SLICE, SOLVED_SLICE, ALL_MOVES, (i, m) => {
-    const slice = i % N_SLICE;
-    const flip = (i / N_SLICE) | 0;
-    return T.flipMove[flip * 18 + m] * N_SLICE + T.sliceMove[slice * 18 + m];
-  });
-  T.pruneTwistFlip = pruningTable(N_TWIST * N_FLIP, 0, ALL_MOVES, (i, m) => {
-    const flip = i % N_FLIP;
-    const twist = (i / N_FLIP) | 0;
-    return T.twistMove[twist * 18 + m] * N_FLIP + T.flipMove[flip * 18 + m];
-  });
-  T.pruneCornerSlice = pruningTable(N_CPERM * N_SPERM, 0, PHASE2_MOVES, (i, m) => {
-    const sperm = i % N_SPERM;
-    const cperm = (i / N_SPERM) | 0;
-    return T.cpermMove[cperm * 18 + m] * N_SPERM + T.spermMove[sperm * 18 + m];
-  });
-  T.pruneEdgeSlice = pruningTable(N_EPERM * N_SPERM, 0, PHASE2_MOVES, (i, m) => {
-    const sperm = i % N_SPERM;
-    const eperm = (i / N_SPERM) | 0;
-    return T.epermMove[eperm * 18 + m] * N_SPERM + T.spermMove[sperm * 18 + m];
-  });
+  T.cpermMove = permMoveTable(N_CPERM, 8, MOVE_CP, ALL_MOVES);
+  T.epermMove = permMoveTable(N_EPERM, 8, MOVE_EP, PHASE2_MOVES);
+  T.spermMove = permMoveTable(N_SPERM, 4, MOVE_EP.map((ep) => Int8Array.from(ep.slice(8), (v) => v - 8)), PHASE2_MOVES);
+  T.pruneTwistSlice = pairPruningTable(N_TWIST, N_SLICE, 0, SOLVED_SLICE, ALL_MOVES, T.twistMove, T.sliceMove);
+  T.pruneFlipSlice = pairPruningTable(N_FLIP, N_SLICE, 0, SOLVED_SLICE, ALL_MOVES, T.flipMove, T.sliceMove);
+  T.pruneTwistFlip = pairPruningTable(N_TWIST, N_FLIP, 0, 0, ALL_MOVES, T.twistMove, T.flipMove);
+  T.pruneCornerSlice = pairPruningTable(N_CPERM, N_SPERM, 0, 0, PHASE2_MOVES, T.cpermMove, T.spermMove);
+  T.pruneEdgeSlice = pairPruningTable(N_EPERM, N_SPERM, 0, 0, PHASE2_MOVES, T.epermMove, T.spermMove);
   T.fringe = buildFringe();
   T.ready = true;
 }
@@ -517,7 +584,10 @@ function firstSolution(cube, counter) {
       if (phase1Bound(twist, flip, slice) === 0 && (depth === 0 || !IS_PHASE2[path[depth - 1]])) tryPhase2(depth);
       return;
     }
-    if (phase1Bound(twist, flip, slice) > remaining) return;
+    const b1 = T.pruneTwistSlice[twist * N_SLICE + slice];
+    const b2 = T.pruneFlipSlice[flip * N_SLICE + slice];
+    const b3 = T.pruneTwistFlip[twist * N_FLIP + flip];
+    if ((b1 > b2 ? (b1 > b3 ? b1 : b3) : b2 > b3 ? b2 : b3) > remaining) return;
     const next = NEXT1[lastFace];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
@@ -550,11 +620,26 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
   const path = new Int8Array(40);
   const out = new Int8Array(40);
 
+  // Endpoint coordinates from the root cube's permutations composed
+  // with the path moves in reusable buffers (no clone, no allocation).
+  const epCp = new Int8Array(8);
+  const epEp = new Int8Array(12);
+  const epTmp = new Int8Array(12);
   function tryEndpoint(depth) {
-    const atEntry = cube.clone().applyMoves(Array.from(path.subarray(0, depth)));
-    const cperm = permRank(atEntry.cp);
-    const eperm = udPermOf(atEntry.ep);
-    const sperm = slicePermOf(atEntry.ep);
+    for (let i = 0; i < 8; i++) epCp[i] = cube.cp[i];
+    for (let i = 0; i < 12; i++) epEp[i] = cube.ep[i];
+    for (let d = 0; d < depth; d++) {
+      const mcp = MOVE_CP[path[d]];
+      const mep = MOVE_EP[path[d]];
+      for (let to = 0; to < 8; to++) epTmp[to] = epCp[mcp[to]];
+      for (let to = 0; to < 8; to++) epCp[to] = epTmp[to];
+      for (let to = 0; to < 12; to++) epTmp[to] = epEp[mep[to]];
+      for (let to = 0; to < 12; to++) epEp[to] = epTmp[to];
+    }
+    const cperm = rank8At(epCp, 0);
+    const eperm = rank8At(epEp, 0);
+    const sperm = sliceRankAt(epEp);
+    if (depth + phase2Bound(cperm, eperm, sperm) >= best.length) return;
     if (depth + phase2BoundStrong(cperm, eperm, sperm) >= best.length) return;
     for (let i = 0; i < depth; i++) out[i] = path[i];
     const lastFace = depth === 0 ? 6 : (path[depth - 1] / 3) | 0;
@@ -581,7 +666,10 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
       if (phase1Bound(twist, flip, slice) === 0 && (depth === 0 || !IS_PHASE2[path[depth - 1]])) tryEndpoint(depth);
       return;
     }
-    if (phase1Bound(twist, flip, slice) > remaining) return;
+    const b1 = T.pruneTwistSlice[twist * N_SLICE + slice];
+    const b2 = T.pruneFlipSlice[flip * N_SLICE + slice];
+    const b3 = T.pruneTwistFlip[twist * N_FLIP + flip];
+    if ((b1 > b2 ? (b1 > b3 ? b1 : b3) : b2 > b3 ? b2 : b3) > remaining) return;
     const next = NEXT1[lastFace];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];

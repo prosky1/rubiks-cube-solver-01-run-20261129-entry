@@ -29,8 +29,11 @@ import { initTables, solveCube } from './solver.mjs';
 
 const SET_SIZE = 10;
 const FIRST_PASS_NODES = 4_000_000;
-const TOTAL_NODE_CAP = 360_000_000;
-const POLISH_GRANT_NODES = 40_000_000;
+// Total work cap sized to finish well inside the 60 s wall on a slower
+// 1-CPU grader: ~145M nodes measures 17-19 s locally (the previous
+// 360M cap measured 38 s locally and timed out on the grader).
+const TOTAL_NODE_CAP = 145_000_000;
+const POLISH_GRANT_NODES = 50_000_000;
 const MIN_POLISH_NODES = 8_000_000;
 const MAX_ANSWER_BYTES = 1024;
 
