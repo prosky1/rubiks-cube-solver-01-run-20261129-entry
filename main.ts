@@ -17,6 +17,13 @@
 //   behind the rest: on the practice set those were the ones extra
 //   budget did not move. A re-solve only replaces the stored answer
 //   when it is strictly shorter and verified locally against the cube.
+//   Answers of at most 14 moves already score the maximum (par is
+//   14-16), so they are never polished. If searches exhaust early and
+//   cap remains after the first polish pass, later passes escalate:
+//   deep grants to instances that have not had one, then mid-size
+//   grants. A repeated grant of the same size to the same instance
+//   would replay the identical deterministic search, so only strictly
+//   larger grants are ever given.
 //
 // All cutoffs count search nodes reported by the solver, never the
 // clock, and nothing here samples randomness or the environment, so
@@ -151,18 +158,42 @@ function polishOrder(jobs: Job[]): Job[] {
   });
 }
 
+const MAX_SCORE_LENGTH = 14;
+const POLISH_GRANT_MID_NODES = 14_000_000;
+
 function polishPass(jobs: Job[], outputRoot: string, ledger: WorkLedger): void {
-  let first = true;
-  for (const job of polishOrder(jobs)) {
-    if (job.cube === null) continue;
-    if (ledger.remaining() < MIN_POLISH_NODES) break;
-    const grant = Math.min(first ? POLISH_GRANT_NODES : POLISH_GRANT_REST_NODES, ledger.remaining());
-    first = false;
+  const ordered = polishOrder(jobs);
+  const maxGrant = new Map<string, number>();
+
+  // One seeded re-solve of `job` with at most `want` nodes. Returns
+  // false when no grant was attempted (nothing to solve, answer
+  // already at the maximum-score length, or the cap is nearly spent).
+  const grantTo = (job: Job, want: number): boolean => {
+    if (job.cube === null) return false;
+    if (job.answer !== null && job.answer.length <= MAX_SCORE_LENGTH) return false;
+    if (ledger.remaining() < MIN_POLISH_NODES) return false;
+    const grant = Math.min(want, ledger.remaining());
+    maxGrant.set(job.id, Math.max(maxGrant.get(job.id) ?? 0, grant));
     const got = attemptSolve(job, grant, ledger, job.answer);
-    if (got === null) continue;
-    if (job.answer === null || got.moves.length < job.answer.length) {
+    if (got !== null && (job.answer === null || got.moves.length < job.answer.length)) {
       job.answer = got.moves;
       persistAnswer(outputRoot, job);
+    }
+    return true;
+  };
+
+  // First pass: one deep grant, then smaller grants spread wider.
+  let first = true;
+  for (const job of ordered) {
+    if (grantTo(job, first ? POLISH_GRANT_NODES : POLISH_GRANT_REST_NODES)) first = false;
+  }
+
+  // Escalation passes: spend any cap left by searches that exhausted
+  // early on strictly larger grants than each instance has had.
+  for (const tier of [POLISH_GRANT_NODES, POLISH_GRANT_MID_NODES]) {
+    for (const job of ordered) {
+      if ((maxGrant.get(job.id) ?? 0) >= tier) continue;
+      grantTo(job, tier);
     }
   }
 }

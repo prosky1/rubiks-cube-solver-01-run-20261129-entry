@@ -682,7 +682,7 @@ function firstSolution(cube, counter) {
 // tightens every later attempt. `budgetEnd` is the absolute node count at
 // which this orientation stops; the search also stops once `best` reaches
 // `stopLength`.
-function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength = 13) {
+function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength = 14) {
   const twist0 = twistOf(cube.co);
   const flip0 = flipOf(cube.eo);
   const slice0 = sliceOf(cube.ep);
@@ -854,7 +854,7 @@ export function solveCube(cube, nodeBudget, incumbent = null) {
     views.push({ cube: relabelled.inverse(), convert: (moves) => back(invertMoves(moves)) });
   }
   views.forEach((view, index) => {
-    if (best.length <= 13) return;
+    if (best.length <= 14) return;
     const budgetEnd = Math.floor((viewBudget * (index + 1)) / views.length);
     improveOrientation(view.cube, counter, best, view.convert, budgetEnd);
   });
