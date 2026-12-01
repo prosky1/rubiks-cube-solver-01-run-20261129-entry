@@ -7,10 +7,16 @@
 //   whole set is answered before any extra effort is spent.
 //
 //   Pass 2 ("polish"): whatever work remains under a fixed total node
-//   cap is spent re-solving the instances whose current answers are
-//   longest (they have the most headroom above par). A re-solve only
-//   replaces the stored answer when it is strictly shorter and is
-//   verified locally against the cube.
+//   cap is spent re-solving instances, longest answers first. Each
+//   re-solve is seeded with the instance's current answer, so its whole
+//   budget goes to beating that answer instead of re-finding it. The
+//   first polish grant is deep (depth within one solve is what shortens
+//   stubborn answers); later grants are smaller and spread wider.
+//   Instances whose coverage search plateaued early (its last
+//   improvement came in the first fraction of its budget) are demoted
+//   behind the rest: on the practice set those were the ones extra
+//   budget did not move. A re-solve only replaces the stored answer
+//   when it is strictly shorter and verified locally against the cube.
 //
 // All cutoffs count search nodes reported by the solver, never the
 // clock, and nothing here samples randomness or the environment, so
@@ -28,19 +34,28 @@ import { Cube, moveName } from './cube.mjs';
 import { initTables, solveCube } from './solver.mjs';
 
 const SET_SIZE = 10;
-const FIRST_PASS_NODES = 4_000_000;
+const FIRST_PASS_NODES = 3_000_000;
 // Total work cap sized to finish well inside the 60 s wall on a slower
-// 1-CPU grader: ~145M nodes measures 17-19 s locally (the previous
-// 360M cap measured 38 s locally and timed out on the grader).
-const TOTAL_NODE_CAP = 145_000_000;
-const POLISH_GRANT_NODES = 50_000_000;
+// 1-CPU grader. The solver's phase-1 search orders children by a
+// pruning-table key, which finds short answers in far fewer nodes but
+// costs more per node, so the cap is lower than a plain search's.
+const TOTAL_NODE_CAP = 90_000_000;
+// The longest instance gets one deep grant; later instances get a
+// smaller seeded grant so the cap reaches more of the set.
+const POLISH_GRANT_NODES = 28_000_000;
+const POLISH_GRANT_REST_NODES = 8_000_000;
 const MIN_POLISH_NODES = 8_000_000;
+// Coverage searches whose last improvement landed before this fraction
+// of their budget are treated as plateaued and polished last.
+const PLATEAU_FRACTION = 0.15;
 const MAX_ANSWER_BYTES = 1024;
 
 type Job = {
   id: string;
   cube: Cube | null;
   answer: number[] | null;
+  lastImproveNodes: number;
+  coverageNodes: number;
 };
 
 class WorkLedger {
@@ -76,7 +91,7 @@ function gatherJobs(inputRoot: string): Job[] {
     } catch {
       cube = null;
     }
-    jobs.push({ id, cube, answer: null });
+    jobs.push({ id, cube, answer: null, lastImproveNodes: 0, coverageNodes: 0 });
   }
   return jobs;
 }
@@ -92,41 +107,61 @@ function persistAnswer(outputRoot: string, job: Job): void {
   writeFileSync(join(dir, 'solution.txt'), text.slice(0, MAX_ANSWER_BYTES), 'utf8');
 }
 
-function attemptSolve(job: Job, budget: number, ledger: WorkLedger): number[] | null {
+function attemptSolve(
+  job: Job,
+  budget: number,
+  ledger: WorkLedger,
+  incumbent: number[] | null,
+): { moves: number[]; lastImproveNodes: number; nodes: number } | null {
   if (job.cube === null) return null;
-  let outcome: { moves: number[] | null; nodes: number };
+  let outcome: { moves: number[] | null; nodes: number; lastImproveNodes?: number };
   try {
-    outcome = solveCube(job.cube, budget);
+    outcome = solveCube(job.cube, budget, incumbent);
   } catch {
     return null;
   }
   ledger.charge(outcome.nodes);
   if (outcome.moves === null) return null;
   const check = job.cube.clone().applyMoves(outcome.moves);
-  return check.isSolved() ? outcome.moves : null;
+  if (!check.isSolved()) return null;
+  return { moves: outcome.moves, lastImproveNodes: outcome.lastImproveNodes ?? 0, nodes: outcome.nodes };
 }
 
 function coveragePass(jobs: Job[], outputRoot: string, ledger: WorkLedger): void {
   for (const job of jobs) {
-    job.answer = attemptSolve(job, FIRST_PASS_NODES, ledger);
+    const got = attemptSolve(job, FIRST_PASS_NODES, ledger, null);
+    if (got !== null) {
+      job.answer = got.moves;
+      job.lastImproveNodes = got.lastImproveNodes;
+      job.coverageNodes = got.nodes;
+    }
     persistAnswer(outputRoot, job);
   }
 }
 
 function polishOrder(jobs: Job[]): Job[] {
   const rank = (job: Job): number => (job.answer === null ? Number.POSITIVE_INFINITY : job.answer.length);
-  return [...jobs].sort((a, b) => rank(b) - rank(a) || (a.id < b.id ? -1 : 1));
+  const plateaued = (job: Job): boolean =>
+    job.coverageNodes > 0 && job.lastImproveNodes < PLATEAU_FRACTION * job.coverageNodes;
+  return [...jobs].sort((a, b) => {
+    const pa = plateaued(a) ? 1 : 0;
+    const pb = plateaued(b) ? 1 : 0;
+    if (pa !== pb) return pa - pb;
+    return rank(b) - rank(a) || b.lastImproveNodes - a.lastImproveNodes || (a.id < b.id ? -1 : 1);
+  });
 }
 
 function polishPass(jobs: Job[], outputRoot: string, ledger: WorkLedger): void {
+  let first = true;
   for (const job of polishOrder(jobs)) {
     if (job.cube === null) continue;
     if (ledger.remaining() < MIN_POLISH_NODES) break;
-    const grant = Math.min(POLISH_GRANT_NODES, ledger.remaining());
-    const improved = attemptSolve(job, grant, ledger);
-    if (improved === null) continue;
-    if (job.answer === null || improved.length < job.answer.length) {
-      job.answer = improved;
+    const grant = Math.min(first ? POLISH_GRANT_NODES : POLISH_GRANT_REST_NODES, ledger.remaining());
+    first = false;
+    const got = attemptSolve(job, grant, ledger, job.answer);
+    if (got === null) continue;
+    if (job.answer === null || got.moves.length < job.answer.length) {
+      job.answer = got.moves;
       persistAnswer(outputRoot, job);
     }
   }

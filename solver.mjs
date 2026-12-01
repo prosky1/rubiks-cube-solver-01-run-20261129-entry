@@ -257,6 +257,30 @@ function pruningTable(size, start, moves, step) {
   return dist;
 }
 
+// Allocation-free unrank into a caller-owned array: the pool of remaining
+// values is a used-bitmask, and each pick scans for the k-th unused value —
+// the same order permUnrank's splice pool produces.
+function permUnrankInto(rank, n, out) {
+  let used = 0;
+  for (let i = 0; i < n; i++) {
+    const f = FACT[n - 1 - i];
+    let pick = (rank / f) | 0;
+    rank -= pick * f;
+    let v = -1;
+    for (let cand = 0; cand < n; cand++) {
+      if (!(used & (1 << cand))) {
+        if (pick === 0) {
+          v = cand;
+          break;
+        }
+        pick--;
+      }
+    }
+    used |= 1 << v;
+    out[i] = v;
+  }
+}
+
 // Permutation move tables by direct composition: the table entry for a
 // permutation rank and a move is the rank of the permutation composed
 // with that move's cubie permutation. Same values as building them
@@ -266,8 +290,7 @@ function permMoveTable(size, n, movePerms, moves) {
   const perm = new Array(n);
   const next = new Array(n);
   for (let v = 0; v < size; v++) {
-    const unranked = permUnrank(v, n);
-    for (let i = 0; i < n; i++) perm[i] = unranked[i];
+    permUnrankInto(v, n, perm);
     for (const m of moves) {
       const mp = movePerms[m];
       for (let to = 0; to < n; to++) next[to] = perm[mp[to]];
@@ -283,6 +306,9 @@ function pairPruningTable(sizeA, sizeB, startA, startB, moves, moveA, moveB) {
   const size = sizeA * sizeB;
   const dist = new Uint8Array(size).fill(255);
   const queue = new Int32Array(size);
+  // Pre-scale the A move table by sizeB so each BFS step is a single add.
+  const scaledA = new Int32Array(sizeA * 18);
+  for (let i = 0; i < sizeA * 18; i++) scaledA[i] = moveA[i] * sizeB;
   let head = 0;
   let tail = 0;
   const start = startA * sizeB + startB;
@@ -297,7 +323,7 @@ function pairPruningTable(sizeA, sizeB, startA, startB, moves, moveA, moveB) {
     const bBase = b * 18;
     for (let k = 0; k < moves.length; k++) {
       const m = moves[k];
-      const nxt = moveA[aBase + m] * sizeB + moveB[bBase + m];
+      const nxt = scaledA[aBase + m] + moveB[bBase + m];
       if (dist[nxt] === 255) {
         dist[nxt] = nextDist;
         queue[tail++] = nxt;
@@ -337,13 +363,58 @@ function phase2Key(cperm, eperm, sperm) {
 function buildFringe() {
   const fringe = new Map();
   const seenPair = new Set();
-  const queue = [[0, 0, 0, 6, 0, []]];
+  // BFS queue as parallel typed-array columns with a parent index per node,
+  // so no per-node array or sequence copies are allocated; a fringe entry's
+  // move sequence is rebuilt by walking its parent chain (depth <= 6).
+  let cap = 1 << 16;
+  let qC = new Int32Array(cap);
+  let qE = new Int32Array(cap);
+  let qS = new Int32Array(cap);
+  let qParent = new Int32Array(cap);
+  let qFace = new Uint8Array(cap);
+  let qDist = new Uint8Array(cap);
+  let qMove = new Uint8Array(cap);
+  let tail = 0;
+  const push = (c, e, s, face, dist, parent, move) => {
+    if (tail === cap) {
+      cap *= 2;
+      const grow = (arr, Ctor) => {
+        const grown = new Ctor(cap);
+        grown.set(arr);
+        return grown;
+      };
+      qC = grow(qC, Int32Array);
+      qE = grow(qE, Int32Array);
+      qS = grow(qS, Int32Array);
+      qParent = grow(qParent, Int32Array);
+      qFace = grow(qFace, Uint8Array);
+      qDist = grow(qDist, Uint8Array);
+      qMove = grow(qMove, Uint8Array);
+    }
+    qC[tail] = c;
+    qE[tail] = e;
+    qS[tail] = s;
+    qFace[tail] = face;
+    qDist[tail] = dist;
+    qParent[tail] = parent;
+    qMove[tail] = move;
+    return tail++;
+  };
+  const seqOf = (idx) => {
+    const seq = [];
+    for (let i = idx; qParent[i] !== -1; i = qParent[i]) seq.push(qMove[i]);
+    return seq.reverse();
+  };
   seenPair.add(phase2Key(0, 0, 0) * 7 + 6);
   fringe.set(phase2Key(0, 0, 0), { dist: 0, seq: [] });
-  for (let head = 0; head < queue.length; head++) {
-    const [cperm, eperm, sperm, lastFace, dist, seq] = queue[head];
+  push(0, 0, 0, 6, 0, -1, 0);
+  for (let head = 0; head < tail; head++) {
+    const dist = qDist[head];
     if (dist === FRINGE_DEPTH) continue;
-    const next = NEXT2[lastFace];
+    const cperm = qC[head];
+    const eperm = qE[head];
+    const sperm = qS[head];
+    const next = NEXT2[qFace[head]];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       const nc = T.cpermMove[cperm * 18 + m];
@@ -353,9 +424,8 @@ function buildFringe() {
       const pair = key * 7 + ((m / 3) | 0);
       if (seenPair.has(pair)) continue;
       seenPair.add(pair);
-      const nseq = seq.concat(m);
-      if (!fringe.has(key)) fringe.set(key, { dist: dist + 1, seq: nseq });
-      queue.push([nc, ne, ns, (m / 3) | 0, dist + 1, nseq]);
+      const idx = push(nc, ne, ns, (m / 3) | 0, dist + 1, head, m);
+      if (!fringe.has(key)) fringe.set(key, { dist: dist + 1, seq: seqOf(idx) });
     }
   }
   return fringe;
@@ -619,6 +689,11 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
   const lb1 = phase1Bound(twist0, flip0, slice0);
   const path = new Int8Array(40);
   const out = new Int8Array(40);
+  const ordB = new Int8Array(18 * 40);
+  const ordM = new Int8Array(18 * 40);
+  const ordT = new Int16Array(18 * 40);
+  const ordF = new Int16Array(18 * 40);
+  const ordS = new Int16Array(18 * 40);
 
   // Endpoint coordinates from the root cube's permutations composed
   // with the path moves in reusable buffers (no clone, no allocation).
@@ -652,6 +727,7 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
       if (candidate.length < best.length) {
         best.moves = candidate;
         best.length = candidate.length;
+        best.lastImproveNodes = counter.nodes;
       }
     }
   }
@@ -671,6 +747,31 @@ function improveOrientation(cube, counter, best, convert, budgetEnd, stopLength 
     const b3 = T.pruneTwistFlip[twist * N_FLIP + flip];
     if ((b1 > b2 ? (b1 > b3 ? b1 : b3) : b2 > b3 ? b2 : b3) > remaining) return;
     const next = NEXT1[lastFace];
+    if (depth < 8) {
+      const ob = depth * 18;
+      let cnt = 0;
+      for (let k = 0; k < next.length; k++) {
+        const m = next[k];
+        const nt = T.twistMove[twist * 18 + m];
+        const nf = T.flipMove[flip * 18 + m];
+        const ns = T.sliceMove[slice * 18 + m];
+        const cb = T.pruneTwistSlice[nt * N_SLICE + ns];
+        if (cb > remaining - 1) continue;
+        let j = cnt++;
+        while (j > 0 && ordB[ob + j - 1] > cb) {
+          ordB[ob + j] = ordB[ob + j - 1]; ordM[ob + j] = ordM[ob + j - 1]; ordT[ob + j] = ordT[ob + j - 1]; ordF[ob + j] = ordF[ob + j - 1]; ordS[ob + j] = ordS[ob + j - 1];
+          j--;
+        }
+        ordB[ob + j] = cb; ordM[ob + j] = m; ordT[ob + j] = nt; ordF[ob + j] = nf; ordS[ob + j] = ns;
+      }
+      for (let k = 0; k < cnt; k++) {
+        const m = ordM[ob + k];
+        path[depth] = m;
+        dfs(depth + 1, remaining - 1, ordT[ob + k], ordF[ob + k], ordS[ob + k], (m / 3) | 0);
+        if (counter.stopped || best.length <= stopLength) return;
+      }
+      return;
+    }
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
@@ -730,11 +831,15 @@ function shortenSolution(cube, moves, counter, budgetEnd) {
   return current;
 }
 
-export function solveCube(cube, nodeBudget) {
+export function solveCube(cube, nodeBudget, incumbent = null) {
   initTables();
   if (cube.isSolved()) return { moves: [], nodes: 0 };
   const counter = { nodes: 0, limit: nodeBudget, stopped: false };
-  const best = { moves: null, length: 1000 };
+  // Seeded incumbent: when the caller already holds a solution, the
+  // search prunes against it from the first node instead of spending
+  // budget re-finding it.
+  const seed = incumbent && incumbent.length > 0 && cube.clone().applyMoves(incumbent).isSolved() ? incumbent : null;
+  const best = seed ? { moves: seed.slice(), length: seed.length } : { moves: null, length: 1000 };
 
   // Six orientations share nine tenths of the budget evenly: the cube and
   // its inverse under each of the three axis relabellings (UD, FB, RL
@@ -767,12 +872,12 @@ export function solveCube(cube, nodeBudget) {
 
   const shortened = shortenSolution(cube, best.moves, counter, nodeBudget);
   if (cube.clone().applyMoves(shortened).isSolved()) {
-    return { moves: shortened, nodes: counter.nodes };
+    return { moves: shortened, nodes: counter.nodes, lastImproveNodes: best.lastImproveNodes || 0 };
   }
   const simplified = simplifyMoves(best.moves);
   if (cube.clone().applyMoves(simplified).isSolved()) {
-    return { moves: simplified, nodes: counter.nodes };
+    return { moves: simplified, nodes: counter.nodes, lastImproveNodes: best.lastImproveNodes || 0 };
   }
-  return { moves: best.moves, nodes: counter.nodes };
+  return { moves: best.moves, nodes: counter.nodes, lastImproveNodes: best.lastImproveNodes || 0 };
 }
 
